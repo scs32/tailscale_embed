@@ -33,12 +33,28 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
     /// come back because some later start failed.
     private var lastGoodConfig: StartConfig?
 
-    /// How long a rollback may wait for the old node to reconnect. Short,
-    /// because it runs after the failed start already spent its own timeout,
-    /// and the two together should fit TailscaleGuard's 60s ceiling (45 + 10
-    /// by default, plus however long stopping the old node took). The node is
-    /// kept either way (setTolerateSlowUp) and converges later.
-    private static let rollbackUpTimeoutSeconds = 10
+    // A switch is stop old + start new + (on failure) close new + start old,
+    // and all of it has to finish inside TailscaleGuard's connectTimeout (60s
+    // by default, against a 45s upTimeout) or the user is told Tailscale is
+    // stuck when it is merely offline. So the steps share one budget measured
+    // from the beginning, instead of each getting a full timeout of its own.
+
+    /// What a whole switch may take beyond the configured upTimeout. The rest
+    /// of the guard's 15s margin covers the short bounded calls after Up.
+    private static let switchGraceSeconds = 10
+    private static let maxRollbackSeconds = 10
+
+    /// Up() timeout for the new node: time spent stopping the old one counts
+    /// against it, down to a floor that still allows a healthy connect.
+    static func startTimeout(upTimeout: Int, elapsed: Int) -> Int {
+        max(min(upTimeout, 10), upTimeout - elapsed)
+    }
+
+    /// Up() timeout for a rollback: whatever is left of the budget. It can be
+    /// tiny; the node is kept regardless (setTolerateSlowUp) and converges.
+    static func rollbackTimeout(upTimeout: Int, elapsed: Int) -> Int {
+        max(1, min(maxRollbackSeconds, upTimeout + switchGraceSeconds - elapsed))
+    }
 
     /// Rebinds magicsock on every network path change. iOS invalidates UDP
     /// sockets on WiFi↔cellular handoffs and radio power transitions that
@@ -206,7 +222,16 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
         // StartProxy blocks until the node is authenticated (up to the
         // configured timeout) — keep it off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
-            previous?.stopProxy()
+            let began = DispatchTime.now()
+            func elapsedSeconds() -> Int {
+                let ns = DispatchTime.now().uptimeNanoseconds - began.uptimeNanoseconds
+                return Int((Double(ns) / 1_000_000_000).rounded(.up))
+            }
+            if let previous {
+                previous.stopProxy()
+                instance?.setUpTimeoutSeconds(Self.startTimeout(
+                    upTimeout: config.upTimeoutSeconds, elapsed: elapsedSeconds()))
+            }
             do {
                 var port: Int = 0
                 try instance?.startProxy(&port)
@@ -229,8 +254,8 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
                 if let lastGood = rollbackConfig,
                    let fallbackDir = self.stateDirectory(identity: lastGood.identity),
                    let fallback = self.makeInstance(stateDir: fallbackDir, config: lastGood) {
-                    fallback.setUpTimeoutSeconds(
-                        min(lastGood.upTimeoutSeconds, Self.rollbackUpTimeoutSeconds))
+                    fallback.setUpTimeoutSeconds(Self.rollbackTimeout(
+                        upTimeout: config.upTimeoutSeconds, elapsed: elapsedSeconds()))
                     fallback.setTolerateSlowUp(true)
                     var port: Int = 0
                     if (try? fallback.startProxy(&port)) != nil {

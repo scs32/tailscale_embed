@@ -591,3 +591,38 @@ func TestBringUp(t *testing.T) {
 		})
 	}
 }
+
+func TestCodeOf(t *testing.T) {
+	inner := errors.New("boom")
+	err := fmt.Errorf("outer: %w", codedErr(ErrCodeAuthTimeout, inner))
+	if got := codeOf(err); got != ErrCodeAuthTimeout {
+		t.Errorf("codeOf(wrapped) = %q", got)
+	}
+	if !errors.Is(err, inner) {
+		t.Error("codedErr must keep the cause reachable")
+	}
+	// Text alone must not count: only a real coded error carries a code.
+	if got := codeOf(errors.New("tsembed:AUTH_TIMEOUT: x")); got != "" {
+		t.Errorf("codeOf(plain) = %q, want empty", got)
+	}
+}
+
+// A rollback keeps a node that is merely slow to come up.
+func TestStartProxyToleratesSlowUp(t *testing.T) {
+	ts := &Tailscale{
+		upFn: upBlocks,
+		peekFn: func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{BackendState: "Starting"}, nil
+		},
+		upTimeout:      200 * time.Millisecond,
+		tolerateSlowUp: true,
+	}
+	port, err := ts.StartProxy()
+	if err != nil || port == 0 {
+		t.Fatalf("StartProxy = %d, %v; want a running proxy", port, err)
+	}
+	defer ts.StopProxy()
+	if !ts.IsRunning() {
+		t.Error("node should count as running")
+	}
+}

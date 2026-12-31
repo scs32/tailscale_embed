@@ -36,8 +36,27 @@ const (
 	ErrCodeNeedsApproval     = "NEEDS_APPROVAL"      // node is waiting for a tailnet admin to approve it
 )
 
+// codedError pairs an error with its stable code. The text form is only for
+// the trip across gomobile; Go callers use codeOf.
+type codedError struct {
+	code string
+	err  error
+}
+
+func (e *codedError) Error() string { return "tsembed:" + e.code + ": " + e.err.Error() }
+func (e *codedError) Unwrap() error { return e.err }
+
 func codedErr(code string, err error) error {
-	return fmt.Errorf("tsembed:%s: %w", code, err)
+	return &codedError{code: code, err: err}
+}
+
+// codeOf returns the stable code carried by err, or "" if it has none.
+func codeOf(err error) string {
+	var ce *codedError
+	if errors.As(err, &ce) {
+		return ce.code
+	}
+	return ""
 }
 
 // classifyUpError maps a tsnet Up() failure to a stable error code. The
@@ -357,7 +376,7 @@ func (t *Tailscale) StartProxy() (int, error) {
 	switch {
 	case err == nil:
 		log.Printf("[tsnet] up: %s (%v)", status.Self.HostName, status.TailscaleIPs)
-	case t.tolerateSlowUp && strings.HasPrefix(err.Error(), "tsembed:"+ErrCodeAuthTimeout+":"):
+	case t.tolerateSlowUp && codeOf(err) == ErrCodeAuthTimeout:
 		log.Printf("[tsnet] not up yet, keeping node (it connects when the network allows): %v", err)
 	default:
 		t.server.Close()
@@ -369,7 +388,7 @@ func (t *Tailscale) StartProxy() (int, error) {
 	// the in-app node — no OS routing tables are touched.
 	if t.acceptRoutes {
 		// Not ctx: after a tolerated timeout it has already expired.
-		prefCtx, prefCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		prefCtx, prefCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		t.applyRouteAll(prefCtx, t.server)
 		prefCancel()
 	}
