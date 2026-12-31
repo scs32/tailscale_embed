@@ -56,6 +56,9 @@ class FakeTailscaleBackend extends TailscaleBackend {
   /// Ports passed to [installWebViewProxy], oldest first.
   final List<int> webViewProxyPorts = [];
 
+  /// How many times [clearWebViewProxy] was called.
+  int webViewProxyClears = 0;
+
   String? _active;
   bool _running = false;
 
@@ -126,5 +129,10 @@ class FakeTailscaleBackend extends TailscaleBackend {
   @override
   Future<void> installWebViewProxy(int port) async {
     webViewProxyPorts.add(port);
+  }
+
+  @override
+  Future<void> clearWebViewProxy() async {
+    webViewProxyClears++;
   }
 }

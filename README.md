@@ -58,6 +58,16 @@ has been running in production on iOS since July 2026.
 - **Transactional restarts**: if a re-start with new settings fails (bad
   auth key, timeout), the plugin rolls back to the previously-working node
   instead of leaving the user with no tunnel.
+  If that was an identity switch, later `ensure()` calls (every app resume)
+  keep the restored node running and rethrow the original error rather than
+  tearing it down to fail again. The switch is retried when the config changes,
+  on an explicit `start()`/`restart()`, or after two minutes if the failure
+  could be temporary. A node that was already stopped is never brought back.
+- **Expired sign-in is reported as such**: a node whose key has expired (or
+  that never had one) fails with `NEEDS_LOGIN` instead of a timeout, and
+  `status().needsLogin` is true if it expires while running. Recover by
+  supplying a fresh auth key. A node awaiting admin approval fails with
+  `NEEDS_APPROVAL`.
 
 ## Installation
 

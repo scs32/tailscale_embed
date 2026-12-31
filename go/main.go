@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/ipn"
@@ -31,6 +32,8 @@ const (
 	ErrCodeProxyBindFailed   = "PROXY_BIND_FAILED"   // couldn't bind the local proxy listener
 	ErrCodeNotRunning        = "NOT_RUNNING"         // operation requires a running node
 	ErrCodeStatusUnavailable = "STATUS_UNAVAILABLE"  // node is running but Status() momentarily failed
+	ErrCodeNeedsLogin        = "NEEDS_LOGIN"         // node must re-authenticate: no key, or its node key expired
+	ErrCodeNeedsApproval     = "NEEDS_APPROVAL"      // node is waiting for a tailnet admin to approve it
 )
 
 func codedErr(code string, err error) error {
@@ -82,14 +85,23 @@ type Tailscale struct {
 	proxy      *http.Server
 	httpClient *http.Client // shared transport for non-CONNECT requests
 	listener   net.Listener
-	proxyPort  int
-	mu         sync.Mutex
-	running    bool
+	mu         sync.Mutex // serializes lifecycle ops; StartProxy holds it for all of Up()
 	stateDir   string
 	identity   string
 
+	// running and proxyPort are written under mu but read WITHOUT it. The
+	// native layer calls IsRunning/GetPort on the iOS main thread, and mu is
+	// held across Up() (up to upTimeout) — taking it there froze the whole app
+	// for the duration of a connect.
+	running   atomic.Bool
+	proxyPort atomic.Int64
+
 	upTimeout    time.Duration
 	acceptRoutes bool
+
+	// tolerateSlowUp keeps a node whose Up() merely timed out (see
+	// SetTolerateSlowUp).
+	tolerateSlowUp bool
 
 	// Retained so the watchdog can rebuild the tsnet.Server from scratch —
 	// a dead magicsock receive goroutine is only respawned by a full
@@ -139,9 +151,11 @@ type Tailscale struct {
 	// across a full stop→start can't register into the NEW lifetime's registry
 	// (its stale generation no longer matches).
 
-	// Test seams; nil means the real rebindMagicsock / restartServer.
+	// Test seams; nil means the real rebindMagicsock / restartServer / tsnet.
 	rebindFn  func(reason string)
 	restartFn func(reason string)
+	upFn      func(ctx context.Context) (*ipnstate.Status, error)
+	peekFn    func(ctx context.Context) (*ipnstate.Status, error)
 }
 
 // NewTailscale creates a new Tailscale instance with the given state
@@ -228,13 +242,110 @@ func (t *Tailscale) SetAcceptRoutes(v bool) {
 	t.acceptRoutes = v
 }
 
+// SetTolerateSlowUp makes StartProxy succeed when the node merely fails to
+// come up in time. Up() only watches an already-started backend, so the node
+// keeps connecting on its own once the network allows. Used for rollbacks: the
+// node was working moments ago, and when a switch failed because the device is
+// offline, giving up on the old node too would leave nothing to recover.
+// Definitive failures (bad key, login required) still fail. Call before
+// StartProxy.
+func (t *Tailscale) SetTolerateSlowUp(v bool) {
+	t.tolerateSlowUp = v
+}
+
+// loginPollInterval is how often bringUp checks for a login demand.
+const loginPollInterval = 500 * time.Millisecond
+
+// loginRequired reports whether control has answered with "a human must visit
+// this URL". The NeedsLogin state alone isn't enough: tsnet passes through it
+// briefly even when a valid auth key is about to be accepted.
+func loginRequired(st *ipnstate.Status) bool {
+	return st != nil && st.AuthURL != ""
+}
+
+// peek reads the live node status, bypassing the dial-path cache.
+func (t *Tailscale) peek(ctx context.Context) (*ipnstate.Status, error) {
+	if t.peekFn != nil {
+		return t.peekFn(ctx)
+	}
+	lc, err := t.srv().LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	return lc.StatusWithoutPeers(ctx)
+}
+
+// bringUp runs tsnet's Up(), which never returns on NeedsLogin or
+// NeedsMachineAuth — it just waits for ctx. Left alone, an expired node key
+// costs the full timeout and then reads as a network problem. So watch for the
+// login demand alongside it and fail promptly with a code that says what is
+// actually wrong. Returned errors are coded.
+func (t *Tailscale) bringUp(ctx context.Context) (*ipnstate.Status, error) {
+	up := t.upFn
+	if up == nil {
+		up = t.server.Up
+	}
+	upCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var needsLogin atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(loginPollInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-upCtx.Done():
+				return
+			case <-tick.C:
+			}
+			if st, err := t.peek(upCtx); err == nil && loginRequired(st) {
+				needsLogin.Store(true)
+				cancel()
+				return
+			}
+		}
+	}()
+
+	st, err := up(upCtx)
+	cancel()
+	wg.Wait()
+	if err == nil {
+		return st, nil
+	}
+
+	loginErr := codedErr(ErrCodeNeedsLogin,
+		errors.New("this device must sign in to Tailscale again (no auth key, or its node key expired)"))
+	if needsLogin.Load() {
+		return nil, loginErr
+	}
+	code := classifyUpError(err)
+	if code == ErrCodeAuthTimeout {
+		// ctx is spent; ask once more on a fresh one what Up() was stuck on.
+		peekCtx, peekCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer peekCancel()
+		if st, perr := t.peek(peekCtx); perr == nil {
+			if loginRequired(st) {
+				return nil, loginErr
+			}
+			if st != nil && st.BackendState == ipn.NeedsMachineAuth.String() {
+				return nil, codedErr(ErrCodeNeedsApproval,
+					errors.New("this device is waiting for a tailnet admin to approve it"))
+			}
+		}
+	}
+	return nil, codedErr(code, fmt.Errorf("failed to start tsnet: %w", err))
+}
+
 // StartProxy starts the tsnet server and HTTP proxy, returning the proxy port.
 func (t *Tailscale) StartProxy() (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.running {
-		return t.proxyPort, nil
+	if t.running.Load() {
+		return t.GetPort(), nil
 	}
 
 	// Start tsnet and block until the node is authenticated and running,
@@ -242,18 +353,25 @@ func (t *Tailscale) StartProxy() (int, error) {
 	// leaving the node in NeedsLogin.
 	ctx, cancel := context.WithTimeout(context.Background(), t.upTimeout)
 	defer cancel()
-	status, err := t.server.Up(ctx)
-	if err != nil {
+	status, err := t.bringUp(ctx)
+	switch {
+	case err == nil:
+		log.Printf("[tsnet] up: %s (%v)", status.Self.HostName, status.TailscaleIPs)
+	case t.tolerateSlowUp && strings.HasPrefix(err.Error(), "tsembed:"+ErrCodeAuthTimeout+":"):
+		log.Printf("[tsnet] not up yet, keeping node (it connects when the network allows): %v", err)
+	default:
 		t.server.Close()
-		return 0, codedErr(classifyUpError(err), fmt.Errorf("failed to start tsnet: %w", err))
+		return 0, err
 	}
-	log.Printf("[tsnet] up: %s (%v)", status.Self.HostName, status.TailscaleIPs)
 
 	// tsnet defaults RouteAll (accept-routes) to false; enable it so the
 	// embedded netstack routes peer-advertised subnets. This only affects
 	// the in-app node — no OS routing tables are touched.
 	if t.acceptRoutes {
-		t.applyRouteAll(ctx, t.server)
+		// Not ctx: after a tolerated timeout it has already expired.
+		prefCtx, prefCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		t.applyRouteAll(prefCtx, t.server)
+		prefCancel()
 	}
 
 	// Create listener on random port
@@ -263,7 +381,7 @@ func (t *Tailscale) StartProxy() (int, error) {
 		return 0, codedErr(ErrCodeProxyBindFailed, fmt.Errorf("failed to create listener: %w", err))
 	}
 	t.listener = listener
-	t.proxyPort = listener.Addr().(*net.TCPAddr).Port
+	t.proxyPort.Store(int64(listener.Addr().(*net.TCPAddr).Port))
 
 	// One shared transport for all plain-HTTP proxying, so connections are
 	// reused across requests instead of building a Transport per request.
@@ -306,10 +424,10 @@ func (t *Tailscale) StartProxy() (int, error) {
 		err := t.proxy.Serve(listener)
 		log.Printf("[proxy] server exited: %v", err)
 	}()
-	log.Printf("[proxy] listening on 127.0.0.1:%d", t.proxyPort)
+	log.Printf("[proxy] listening on 127.0.0.1:%d", t.GetPort())
 
-	t.running = true
-	return t.proxyPort, nil
+	t.running.Store(true)
+	return t.GetPort(), nil
 }
 
 // EnsureProxy verifies the local proxy listener is still accepting
@@ -321,7 +439,7 @@ func (t *Tailscale) EnsureProxy() (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if !t.running {
+	if !t.running.Load() {
 		return 0, codedErr(ErrCodeNotRunning, errors.New("tailscale is not running"))
 	}
 
@@ -333,12 +451,12 @@ func (t *Tailscale) EnsureProxy() (int, error) {
 	t.rebindMagicsock("tsembed-resume")
 
 	// Health check: can we reach our own listener?
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", t.proxyPort), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", t.GetPort()), 2*time.Second)
 	if err == nil {
 		conn.Close()
-		return t.proxyPort, nil
+		return t.GetPort(), nil
 	}
-	log.Printf("[proxy] listener on port %d is dead (%v), rebinding", t.proxyPort, err)
+	log.Printf("[proxy] listener on port %d is dead (%v), rebinding", t.GetPort(), err)
 
 	if t.listener != nil {
 		t.listener.Close()
@@ -348,14 +466,14 @@ func (t *Tailscale) EnsureProxy() (int, error) {
 		return 0, codedErr(ErrCodeProxyBindFailed, fmt.Errorf("failed to rebind listener: %w", err))
 	}
 	t.listener = listener
-	t.proxyPort = listener.Addr().(*net.TCPAddr).Port
+	t.proxyPort.Store(int64(listener.Addr().(*net.TCPAddr).Port))
 
 	go func() {
 		err := t.proxy.Serve(listener)
 		log.Printf("[proxy] server exited: %v", err)
 	}()
-	log.Printf("[proxy] rebound on 127.0.0.1:%d", t.proxyPort)
-	return t.proxyPort, nil
+	log.Printf("[proxy] rebound on 127.0.0.1:%d", t.GetPort())
+	return t.GetPort(), nil
 }
 
 // RebindNetwork re-binds magicsock's UDP sockets and re-runs STUN discovery.
@@ -517,7 +635,7 @@ func (t *Tailscale) restartServer(reason string) {
 	defer t.restartMu.Unlock()
 
 	t.mu.Lock()
-	if !t.running {
+	if !t.running.Load() {
 		t.mu.Unlock()
 		return
 	}
@@ -542,7 +660,7 @@ func (t *Tailscale) restartServer(reason string) {
 	}
 
 	t.mu.Lock()
-	if !t.running {
+	if !t.running.Load() {
 		// StopProxy ran while we were coming up; don't resurrect the node.
 		t.mu.Unlock()
 		ns.Close()
@@ -618,9 +736,15 @@ func (t *Tailscale) StopProxy() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if !t.running {
+	if !t.running.Load() {
 		return
 	}
+
+	// Flip these first: IsRunning no longer waits for mu, so a reader during
+	// the teardown below must already see a stopped node, not a running one
+	// whose server is closing underneath it.
+	t.running.Store(false)
+	t.proxyPort.Store(0)
 
 	if t.proxy != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -655,23 +779,17 @@ func (t *Tailscale) StopProxy() {
 	t.stMu.Lock()
 	t.st = nil
 	t.stMu.Unlock()
-
-	t.running = false
-	t.proxyPort = 0
 }
 
-// IsRunning returns whether the proxy is currently running.
+// IsRunning returns whether the proxy is currently running. Never blocks:
+// false while a start is still in progress or once a stop has begun.
 func (t *Tailscale) IsRunning() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.running
+	return t.running.Load()
 }
 
-// GetPort returns the current proxy port, or 0 if not running.
+// GetPort returns the current proxy port, or 0 if not running. Never blocks.
 func (t *Tailscale) GetPort() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.proxyPort
+	return int(t.proxyPort.Load())
 }
 
 // StatusJSON returns a JSON summary of the node's state for consumer UIs:

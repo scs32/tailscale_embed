@@ -49,6 +49,11 @@ class TailscaleStatus {
 
   bool get isHealthy => running && backendState == 'Running' && health.isEmpty;
 
+  /// The node is up locally but must sign in to the tailnet again, typically
+  /// because its node key expired. [running] stays true in this state, so check
+  /// this before showing "connected". Recover by starting with a fresh auth key.
+  bool get needsLogin => running && backendState == 'NeedsLogin';
+
   int get onlinePeerCount => peers.where((p) => p.online).length;
 
   factory TailscaleStatus.fromJson(Map<String, dynamic> json) {

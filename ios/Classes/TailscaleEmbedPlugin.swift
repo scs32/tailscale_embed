@@ -27,8 +27,18 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
     /// working node isn't torn down for nothing. This includes the identity:
     /// a failed switch to identity B restarts identity A's node (tunnel-up
     /// beats consistency). The persisted identity makes the rollback start
-    /// succeed even with a consumed key.
+    /// succeed even with a consumed key. Only consulted when that node was
+    /// still running as the new start began, and forgotten on stop: a node
+    /// the user turned off (or whose identity was since deleted) must not
+    /// come back because some later start failed.
     private var lastGoodConfig: StartConfig?
+
+    /// How long a rollback may wait for the old node to reconnect. Short,
+    /// because it runs after the failed start already spent its own timeout,
+    /// and the two together should fit TailscaleGuard's 60s ceiling (45 + 10
+    /// by default, plus however long stopping the old node took). The node is
+    /// kept either way (setTolerateSlowUp) and converges later.
+    private static let rollbackUpTimeoutSeconds = 10
 
     /// Rebinds magicsock on every network path change. iOS invalidates UDP
     /// sockets on WiFi↔cellular handoffs and radio power transitions that
@@ -68,6 +78,11 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
             handleStatus(result: result)
         case "installWebViewProxy":
             handleInstallWebViewProxy(call: call, result: result)
+        case "clearWebViewProxy":
+            if #available(iOS 17.0, *) {
+                WKWebsiteDataStore.default().proxyConfigurations = []
+            }
+            result(nil)
         case "getActiveIdentity":
             result(tailscale?.isRunning() == true ? activeIdentity : nil)
         case "listIdentities":
@@ -178,12 +193,12 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
             return
         }
 
-        // Stop existing instance if running. tsnet instances share the state
-        // dir, so the old node must stop before the new one starts; if the
-        // new one fails, we roll back to the last good config below.
-        if tailscale?.isRunning() == true {
-            tailscale?.stopProxy()
-        }
+        // The old node (if running) must stop before the new one starts:
+        // tsnet instances can share a state dir. If the new one fails, we roll
+        // back to it below. Stopping can take several seconds with transfers
+        // in flight, so it happens off the main thread with the start.
+        let previous = tailscale?.isRunning() == true ? tailscale : nil
+        let rollbackConfig = previous != nil ? lastGoodConfig : nil
 
         let instance = makeInstance(stateDir: stateDir, config: config)
         tailscale = instance
@@ -191,6 +206,7 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
         // StartProxy blocks until the node is authenticated (up to the
         // configured timeout) — keep it off the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
+            previous?.stopProxy()
             do {
                 var port: Int = 0
                 try instance?.startProxy(&port)
@@ -210,9 +226,12 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
                 var rolledBack = false
                 var runningIdentity: String?
                 var rolledBackPort: Int?
-                if let lastGood = self.lastGoodConfig,
+                if let lastGood = rollbackConfig,
                    let fallbackDir = self.stateDirectory(identity: lastGood.identity),
                    let fallback = self.makeInstance(stateDir: fallbackDir, config: lastGood) {
+                    fallback.setUpTimeoutSeconds(
+                        min(lastGood.upTimeoutSeconds, Self.rollbackUpTimeoutSeconds))
+                    fallback.setTolerateSlowUp(true)
                     var port: Int = 0
                     if (try? fallback.startProxy(&port)) != nil {
                         rolledBack = true
@@ -292,11 +311,17 @@ public class TailscaleEmbedPlugin: NSObject, FlutterPlugin {
     }
 
     private func handleStop(result: @escaping FlutterResult) {
-        tailscale?.stopProxy()
+        let instance = tailscale
         tailscale = nil
         proxyPort = nil
         activeIdentity = nil
-        result(nil)
+        lastGoodConfig = nil
+        // Teardown can take several seconds with transfers in flight; on the
+        // main thread that is a frozen app.
+        DispatchQueue.global(qos: .userInitiated).async {
+            instance?.stopProxy()
+            DispatchQueue.main.async { result(nil) }
+        }
     }
 
     private func handleListIdentities(result: @escaping FlutterResult) {
