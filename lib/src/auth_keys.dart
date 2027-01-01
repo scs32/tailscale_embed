@@ -15,6 +15,13 @@ class TailscaleErrorCodes {
   /// An API token / OAuth secret was supplied instead of a node auth key.
   static const authKeyWrongType = 'AUTH_KEY_WRONG_TYPE';
 
+  /// The node must sign in again: it has no auth key and no usable identity,
+  /// or its node key expired. Supply a fresh auth key; retrying won't help.
+  static const needsLogin = 'NEEDS_LOGIN';
+
+  /// The node registered but is waiting for a tailnet admin to approve it.
+  static const needsApproval = 'NEEDS_APPROVAL';
+
   /// Any other tsnet startup failure.
   static const startFailed = 'START_FAILED';
 
@@ -79,6 +86,14 @@ class TailscaleAuthKeys {
         raw.contains('invalid key')) {
       return 'The auth key is invalid, expired, or already used. Generate a '
           'new one and toggle again.';
+    }
+    if (code == TailscaleErrorCodes.needsLogin) {
+      return 'This device needs to sign in to Tailscale again — its access '
+          'expired or it was never set up. Enter a new auth key.';
+    }
+    if (code == TailscaleErrorCodes.needsApproval) {
+      return 'This device is waiting for approval in the Tailscale admin '
+          'console.';
     }
     if (code == TailscaleErrorCodes.authTimeout ||
         raw.contains('timeout') ||

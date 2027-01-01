@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 
+import 'auth_keys.dart';
 import 'backend.dart';
 import 'config.dart';
 import 'method_channel_backend.dart';
@@ -24,6 +25,14 @@ class TailscaleEmbed {
   final ValueNotifier<int?> _proxyPort = ValueNotifier<int?>(null);
   bool _webViewProxy = false;
   void Function(String identity)? _onKeyConsumed;
+
+  /// The last identity switch that failed and was rolled back, while the
+  /// provider may still be asking for it. See [ensure].
+  _FailedSwitch? _failedSwitch;
+
+  /// Clock for the failed-switch cooldown; replaceable in tests.
+  @visibleForTesting
+  DateTime Function() now = DateTime.now;
 
   /// Serializes start/ensure/stop/deleteIdentity so an identity switch is
   /// atomic from callers' point of view: an `ensure()` arriving while a
@@ -118,7 +127,16 @@ class TailscaleEmbed {
       // rollback port before rethrowing — otherwise every findProxy consumer
       // gets connection-refused until the next ensure() re-syncs.
       final details = e.details;
+      _failedSwitch = null;
+      if (details is Map && details['rolledBack'] == false) {
+        // The old node was torn down and nothing replaced it, so the port we
+        // are advertising is dead. (Errors without these details, such as an
+        // invalid identity name, are raised before teardown: the node still
+        // runs and its port stays valid.)
+        await _dropPort();
+      }
       if (details is Map && details['rolledBack'] == true) {
+        _failedSwitch = _FailedSwitch(cfg, e, now());
         final p = details['proxyPort'];
         if (p is int) {
           _proxyPort.value = p;
@@ -133,6 +151,7 @@ class TailscaleEmbed {
       }
       rethrow;
     }
+    _failedSwitch = null;
     await _adoptPort(port);
     // The node is up, so its persisted identity exists — the auth key (if
     // one was set) has been consumed or is no longer needed. Ephemeral
@@ -158,21 +177,75 @@ class TailscaleEmbed {
   /// config provider now names a different identity than the running node,
   /// this switches: the running node stops and the new identity's node
   /// starts (fresh enroll if it has no state yet).
+  ///
+  /// If that switch already failed and rolled back, repeating it would tear
+  /// down the restored, working node on every app resume just to fail again.
+  /// So while the config is unchanged, ensure() keeps the restored node healthy
+  /// and rethrows the original error. It tries the switch again when the config
+  /// changes, or after [switchRetryCooldown] if the failure could be temporary
+  /// (a timeout, not a rejected key). [start]/[restart] always try immediately.
+  ///
+  /// Throws `NEEDS_LOGIN` when the running node's sign-in has expired and the
+  /// config has no auth key to renew it with.
   Future<int> ensure() => _serialized(() async {
         final cfg = config;
         final active = await _backend.activeIdentity();
         if (active != null && active != cfg.identity) {
+          final failed = _failedSwitch;
+          if (failed != null && failed.blocks(cfg, now())) {
+            final port = await _backend.ensure();
+            if (port != null) {
+              await _adoptPort(port);
+              throw failed.errorWith(port, active);
+            }
+          }
           // Identity switch — the backend's start stops the running node
           // before bringing up the new identity's state.
           return _start();
         }
+        // The provider no longer asks for the failed identity; asking for it
+        // again later is a new request.
+        if (active != null) _failedSwitch = null;
         final port = await _backend.ensure();
         if (port != null) {
           await _adoptPort(port);
+          if (await _runningNodeNeedsLogin()) {
+            if (cfg.authKey.isNotEmpty) return _start();
+            throw PlatformException(
+              code: TailscaleErrorCodes.needsLogin,
+              message: 'This device must sign in to Tailscale again '
+                  '(its node key expired).',
+            );
+          }
           return port;
         }
         return _start();
       });
+
+  /// How long [ensure] waits before retrying an identity switch that failed
+  /// for a possibly temporary reason and was rolled back.
+  static const switchRetryCooldown = Duration(minutes: 2);
+
+  Future<bool> _runningNodeNeedsLogin() async {
+    try {
+      return (await _backend.status())?.needsLogin ?? false;
+    } catch (_) {
+      return false; // status is momentarily unavailable; not a verdict
+    }
+  }
+
+  /// Stop advertising a proxy that no longer exists, to Dart clients and to
+  /// webviews alike.
+  Future<void> _dropPort() async {
+    _proxyPort.value = null;
+    if (_webViewProxy) {
+      try {
+        await _backend.clearWebViewProxy();
+      } catch (e) {
+        debugPrint('tailscale_embed: WebView proxy clear failed: $e');
+      }
+    }
+  }
 
   Future<void> _adoptPort(int port) async {
     _proxyPort.value = port;
@@ -196,7 +269,8 @@ class TailscaleEmbed {
         } finally {
           // Even if native stop reported an error, the node is not left
           // running — stop advertising a port that no longer accepts.
-          _proxyPort.value = null;
+          _failedSwitch = null;
+          await _dropPort();
         }
       });
 
@@ -224,4 +298,40 @@ class TailscaleEmbed {
   /// Throws with code `IDENTITY_ACTIVE` if it is currently running.
   Future<void> deleteIdentity(String identity) =>
       _serialized(() => _backend.deleteIdentity(identity));
+}
+
+class _FailedSwitch {
+  _FailedSwitch(this.config, this.error, this.at);
+
+  final TailscaleConfig config;
+  final PlatformException error;
+  final DateTime at;
+
+  /// Failures that the same config will always reproduce.
+  static const _permanent = {
+    TailscaleErrorCodes.authKeyInvalid,
+    TailscaleErrorCodes.authKeyWrongType,
+    TailscaleErrorCodes.needsLogin,
+  };
+
+  bool blocks(TailscaleConfig c, DateTime now) =>
+      c.identity == config.identity &&
+      c.authKey == config.authKey &&
+      c.hostname == config.hostname &&
+      c.ephemeral == config.ephemeral &&
+      c.upTimeout == config.upTimeout &&
+      c.acceptRoutes == config.acceptRoutes &&
+      (_permanent.contains(error.code) ||
+          now.difference(at) < TailscaleEmbed.switchRetryCooldown);
+
+  /// The original error, with details describing the node running now.
+  PlatformException errorWith(int port, String active) => PlatformException(
+        code: error.code,
+        message: error.message,
+        details: {
+          'rolledBack': true,
+          'activeIdentity': active,
+          'proxyPort': port,
+        },
+      );
 }

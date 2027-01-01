@@ -521,3 +521,108 @@ func TestNewServerCarriesConfig(t *testing.T) {
 		t.Errorf("newServer dropped config: %+v", s)
 	}
 }
+
+// A connect holds mu for all of Up(). IsRunning/GetPort are called on the iOS
+// main thread, so waiting on mu there freezes the app.
+func TestIsRunningDoesNotBlockDuringStart(t *testing.T) {
+	ts := &Tailscale{}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		ts.IsRunning()
+		ts.GetPort()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IsRunning/GetPort blocked on the lifecycle lock")
+	}
+}
+
+func upBlocks(ctx context.Context) (*ipnstate.Status, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestBringUp(t *testing.T) {
+	ok := &ipnstate.Status{BackendState: "Running"}
+	tests := []struct {
+		name    string
+		up      func(context.Context) (*ipnstate.Status, error)
+		peek    *ipnstate.Status
+		timeout time.Duration
+		want    string // code, or "" for success
+		fast    bool   // must finish well before timeout
+	}{
+		{"login demanded fails fast", upBlocks,
+			&ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.example/a"}, 30 * time.Second, ErrCodeNeedsLogin, true},
+		{"passing through NeedsLogin is not a login demand", upBlocks,
+			&ipnstate.Status{BackendState: "NeedsLogin"}, time.Second, ErrCodeAuthTimeout, false},
+		{"awaiting approval", upBlocks,
+			&ipnstate.Status{BackendState: "NeedsMachineAuth"}, time.Second, ErrCodeNeedsApproval, false},
+		{"plain timeout", upBlocks,
+			&ipnstate.Status{BackendState: "Starting"}, time.Second, ErrCodeAuthTimeout, false},
+		{"bad key keeps its own code", func(context.Context) (*ipnstate.Status, error) {
+			return nil, errors.New("tsnet.Up: backend: invalid key: expired")
+		}, &ipnstate.Status{}, time.Second, ErrCodeAuthKeyInvalid, true},
+		{"success", func(context.Context) (*ipnstate.Status, error) { return ok, nil },
+			&ipnstate.Status{}, time.Second, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ts := &Tailscale{upFn: tt.up, peekFn: func(context.Context) (*ipnstate.Status, error) { return tt.peek, nil }}
+			ctx, cancel := context.WithTimeout(context.Background(), tt.timeout)
+			defer cancel()
+			start := time.Now()
+			_, err := ts.bringUp(ctx)
+			if tt.want == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.HasPrefix(err.Error(), "tsembed:"+tt.want+": ") {
+				t.Fatalf("got %v, want code %s", err, tt.want)
+			}
+			if d := time.Since(start); tt.fast && d > 5*time.Second {
+				t.Fatalf("took %v, should not wait out the timeout", d)
+			}
+		})
+	}
+}
+
+func TestCodeOf(t *testing.T) {
+	inner := errors.New("boom")
+	err := fmt.Errorf("outer: %w", codedErr(ErrCodeAuthTimeout, inner))
+	if got := codeOf(err); got != ErrCodeAuthTimeout {
+		t.Errorf("codeOf(wrapped) = %q", got)
+	}
+	if !errors.Is(err, inner) {
+		t.Error("codedErr must keep the cause reachable")
+	}
+	// Text alone must not count: only a real coded error carries a code.
+	if got := codeOf(errors.New("tsembed:AUTH_TIMEOUT: x")); got != "" {
+		t.Errorf("codeOf(plain) = %q, want empty", got)
+	}
+}
+
+// A rollback keeps a node that is merely slow to come up.
+func TestStartProxyToleratesSlowUp(t *testing.T) {
+	ts := &Tailscale{
+		upFn: upBlocks,
+		peekFn: func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{BackendState: "Starting"}, nil
+		},
+		upTimeout:      200 * time.Millisecond,
+		tolerateSlowUp: true,
+	}
+	port, err := ts.StartProxy()
+	if err != nil || port == 0 {
+		t.Fatalf("StartProxy = %d, %v; want a running proxy", port, err)
+	}
+	defer ts.StopProxy()
+	if !ts.IsRunning() {
+		t.Error("node should count as running")
+	}
+}

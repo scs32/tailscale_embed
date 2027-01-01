@@ -57,4 +57,9 @@ abstract class TailscaleBackend {
   /// directly). No-op by default; backends without webview support may
   /// leave it unimplemented. On iOS this requires iOS 17+.
   Future<void> installWebViewProxy(int port) async {}
+
+  /// Undo [installWebViewProxy], so webviews go direct again once the local
+  /// proxy is gone instead of failing every load against a dead port. No-op
+  /// by default.
+  Future<void> clearWebViewProxy() async {}
 }

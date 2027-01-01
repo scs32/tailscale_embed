@@ -170,6 +170,135 @@ void main() {
     expect(await embed.isRunning(), isTrue);
   });
 
+  group('failed identity switch', () {
+    late _RollbackBackend rb;
+    const good = TailscaleConfig(enabled: true, authKey: '', identity: 'good');
+    const bad = TailscaleConfig(enabled: true, authKey: 'k1', identity: 'bad');
+
+    setUp(() async {
+      rb = _RollbackBackend();
+      embed.configure(config: () => config, backend: rb);
+      config = good;
+      await embed.start();
+      config = bad;
+    });
+    tearDown(() => embed.now = DateTime.now);
+
+    Future<Object?> ensureError() async {
+      try {
+        await embed.ensure();
+        return null;
+      } catch (e) {
+        return e;
+      }
+    }
+
+    test('later ensures keep the restored node instead of tearing it down',
+        () async {
+      await ensureError();
+      expect(rb.switchAttempts, 1);
+      for (var i = 0; i < 3; i++) {
+        final e = await ensureError();
+        expect(e, isA<PlatformException>());
+        expect((e as PlatformException).code, TailscaleErrorCodes.authKeyInvalid);
+        expect((e.details as Map)['activeIdentity'], 'good');
+      }
+      expect(rb.switchAttempts, 1);
+      expect(embed.proxyPort, isNotNull);
+    });
+
+    test('a new auth key retries the switch', () async {
+      await ensureError();
+      config =
+          const TailscaleConfig(enabled: true, authKey: 'k2', identity: 'bad');
+      await ensureError();
+      expect(rb.switchAttempts, 2);
+    });
+
+    test('going back and asking again retries the switch', () async {
+      await ensureError();
+      config = good;
+      expect(await ensureError(), isNull);
+      config = bad;
+      await ensureError();
+      expect(rb.switchAttempts, 2);
+    });
+
+    test('an explicit start always retries', () async {
+      await ensureError();
+      await expectLater(embed.start(), throwsA(isA<PlatformException>()));
+      expect(rb.switchAttempts, 2);
+    });
+
+    test('a timeout retries after the cooldown, a rejected key does not',
+        () async {
+      var clock = DateTime(2027);
+      embed.now = () => clock;
+
+      await ensureError(); // rejected key
+      clock = clock.add(const Duration(hours: 1));
+      await ensureError();
+      expect(rb.switchAttempts, 1);
+
+      rb.code = TailscaleErrorCodes.authTimeout;
+      await expectLater(embed.start(), throwsA(isA<PlatformException>()));
+      expect(rb.switchAttempts, 2);
+      clock = clock.add(const Duration(minutes: 1));
+      await ensureError();
+      expect(rb.switchAttempts, 2);
+      clock = clock.add(const Duration(minutes: 2));
+      await ensureError();
+      expect(rb.switchAttempts, 3);
+    });
+
+    test('when the rollback fails too, the dead port is dropped', () async {
+      rb.rollbackWorks = false;
+      embed.configure(config: () => config, backend: rb, webViewProxy: true);
+      await expectLater(embed.start(), throwsA(isA<PlatformException>()));
+      expect(embed.proxyPort, isNull);
+      expect(rb.webViewProxyClears, 1);
+      expect(tailscaleFindProxy(Uri.parse('http://a.ts.net/')), 'DIRECT');
+    });
+
+    test('an error raised before teardown keeps the live port', () async {
+      rb.failBeforeTeardown = true;
+      final before = embed.proxyPort;
+      await expectLater(embed.start(), throwsA(isA<PlatformException>()));
+      expect(embed.proxyPort, before);
+    });
+  });
+
+  test('stop points webviews away from the dead proxy', () async {
+    embed.configure(config: () => config, backend: backend, webViewProxy: true);
+    await embed.start();
+    await embed.stop();
+    expect(backend.webViewProxyClears, 1);
+  });
+
+  group('expired sign-in on a running node', () {
+    setUp(() async {
+      await embed.start();
+      backend.statusOverride =
+          const TailscaleStatus(running: true, backendState: 'NeedsLogin');
+    });
+
+    test('ensure reports NEEDS_LOGIN when there is no key', () async {
+      config = const TailscaleConfig(enabled: true, authKey: '');
+      await expectLater(
+          embed.ensure(),
+          throwsA(isA<PlatformException>().having(
+              (e) => e.code, 'code', TailscaleErrorCodes.needsLogin)));
+      expect(backend.startedConfigs, hasLength(1));
+    });
+
+    test('ensure re-enrolls when a key is available', () async {
+      config = const TailscaleConfig(enabled: true, authKey: 'fresh');
+      await embed.ensure();
+      expect(backend.startedConfigs.last.authKey, 'fresh');
+      expect(backend.startedConfigs, hasLength(2));
+    });
+  });
+
   group('proxy routing (findProxy)', () {
     test('routes tailnet hosts and short names via the proxy when running',
         () async {
@@ -273,5 +402,28 @@ class _WebViewFailBackend extends FakeTailscaleBackend {
   Future<void> installWebViewProxy(int port) async {
     throw PlatformException(
         code: TailscaleErrorCodes.unsupported, message: 'iOS 17 required');
+  }
+}
+
+/// Mirrors the native contract: starting another identity stops the running
+/// node, and when that start fails the old node comes back on a new port.
+class _RollbackBackend extends FakeTailscaleBackend {
+  int switchAttempts = 0;
+  bool rollbackWorks = true;
+  bool failBeforeTeardown = false;
+  String code = TailscaleErrorCodes.authKeyInvalid;
+
+  @override
+  Future<int> start(TailscaleConfig config) async {
+    if (config.identity != 'bad') return super.start(config);
+    switchAttempts++;
+    if (failBeforeTeardown) throw PlatformException(code: 'INVALID_ARGUMENT');
+    if (!rollbackWorks) await stop();
+    port++;
+    throw PlatformException(code: code, details: {
+      'rolledBack': rollbackWorks,
+      'activeIdentity': runningIdentity,
+      'proxyPort': rollbackWorks ? port : null,
+    });
   }
 }

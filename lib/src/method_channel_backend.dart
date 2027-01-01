@@ -162,4 +162,9 @@ class MethodChannelTailscaleBackend implements TailscaleBackend {
   Future<void> installWebViewProxy(int port) async {
     await _invoke('installWebViewProxy', {'port': port});
   }
+
+  @override
+  Future<void> clearWebViewProxy() async {
+    await _invoke('clearWebViewProxy');
+  }
 }

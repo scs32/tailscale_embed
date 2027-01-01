@@ -1,5 +1,13 @@
 # tailscale_embed — session notes
 
+## v0.3.10 (released 2027-01-01)
+
+- `IsRunning`/`GetPort` don't wait for a connect, Swift stops the node off the main thread, a rolled-back node stays, `NEEDS_LOGIN` and `NEEDS_APPROVAL`
+  come promptly, and a whole switch stays inside the guard's 60 seconds. Framework **`framework-v1.92.5-10`** (needs the new `setTolerateSlowUp`).
+- The framework comes from the job **framework-build** now: it tests the package, builds on GitHub's Mac, links the example, and keeps the zip as an
+  artifact. To release: download it, `gh release create framework-v...-N`, put tag and checksum into `ios/Framework.lock`. No Xcode of one's own is needed.
+- Not tried on a real iPhone yet.
+
 ## Dual-agent review + fix-bundle session (2026-07-28, latest): v0.3.7 → v0.3.8 → v0.3.9
 
 ### v0.3.9 — second self-review round found one more (generation-scope the tunnel latch)
