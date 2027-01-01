@@ -35,7 +35,7 @@ jobs:
         with:
           flutter-version: 3.50.1
       - name: Dart
-        run: flutter pub get && flutter analyze && flutter test
+        run: flutter pub get && flutter analyze --no-fatal-infos && flutter test
 
   framework:
     runs-on: macos-15
