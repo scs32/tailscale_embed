@@ -1,0 +1,79 @@
+# Test the package and build TailscaleEmbed.xcframework from source on a Mac.
+# The framework is kept as an artifact of the run. Releasing it stays a step
+# of its own (see go/build.sh --publish): this job has no right to write.
+name: framework-build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'go/**'
+      - 'ios/**'
+      - 'lib/**'
+      - 'test/**'
+      - 'example/**'
+      - 'pubspec.yaml'
+      - '.github/workflows/framework-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Go tests, with the race detector
+        run: cd go && go vet ./... && go test -race -count=1 ./...
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+      - name: Dart
+        run: flutter pub get && flutter analyze && flutter test
+
+  framework:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select the newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build the framework
+        run: |
+          (cd go && V=$(go list -m -f '{{.Version}}' golang.org/x/mobile) \
+            && go install "golang.org/x/mobile/cmd/gomobile@$V" "golang.org/x/mobile/cmd/gobind@$V")
+          sh go/build.sh
+          git diff --exit-code go/go.mod go/go.sum
+      - name: Every function that Swift calls is in it
+        run: |
+          H=$(find ios/TailscaleEmbed.xcframework -name 'Tsembed.objc.h' | head -1); test -s "$H"
+          for f in setTolerateSlowUp setUpTimeoutSeconds startProxy stopProxy isRunning; do grep -q "$f" "$H" || { echo "missing: $f"; exit 1; }; done
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.1
+      - name: The example links it
+        run: cd example && flutter build ios --simulator --debug
+      - name: Zip it, as go/build.sh --publish does
+        run: |
+          ditto -c -k --keepParent ios/TailscaleEmbed.xcframework TailscaleEmbed.xcframework.zip
+          shasum -a 256 TailscaleEmbed.xcframework.zip | tee TailscaleEmbed.xcframework.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: framework
+          path: TailscaleEmbed.xcframework.zip*
+          if-no-files-found: error
+          retention-days: 7
